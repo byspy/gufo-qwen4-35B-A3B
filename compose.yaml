@@ -1,0 +1,84 @@
+name: qwen4-35b-a3b-gufo
+
+services:
+  gufo:
+    image: ${GUFO_IMAGE:-ghcr.io/gufo-org/toolboxes/gufo-runtime:0.40.0}
+    container_name: ${GUFO_CONTAINER_NAME:-qwen4-35b-a3b-gufo}
+
+    devices:
+      - /dev/kfd
+      - /dev/dri
+
+    group_add:
+      - keep-groups
+
+    ipc: host
+
+    security_opt:
+      - seccomp:unconfined
+
+    ulimits:
+      memlock: -1
+
+    ports:
+      - "${GUFO_HOST:-0.0.0.0}:${GUFO_API_PORT:-8738}:${GUFO_API_PORT:-8738}"
+
+    environment:
+      GUFO_MODEL_FILE: ${GUFO_MODEL_FILE:-UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf}
+      GUFO_MODEL_ALIAS: ${GUFO_MODEL_ALIAS:-Qwen4-35B-A3B}
+      GUFO_API_PORT: ${GUFO_API_PORT:-8738}
+      GUFO_CTX: ${GUFO_CTX:-262144}
+      GUFO_SESSIONS: ${GUFO_SESSIONS:-2}
+      GUFO_VISION: ${GUFO_VISION:-1}
+      GUFO_MMPROJ_FILE: ${GUFO_MMPROJ_FILE:-mmproj-BF16.gguf}
+      GUFO_SPECULATIVE: ${GUFO_SPECULATIVE:-mtp}
+      GUFO_MTP_MODEL: ${GUFO_MTP_MODEL:-}
+      GUFO_CACHE_RAM_BYTES: ${GUFO_CACHE_RAM_BYTES:-0}
+      GUFO_CACHE_DISK_BYTES: ${GUFO_CACHE_DISK_BYTES:-68719476736}
+      GUFO_THINK: ${GUFO_THINK:-on}
+      GUFO_REASONING_EFFORT: ${GUFO_REASONING_EFFORT:-high}
+      GUFO_PRESERVE_THINKING: ${GUFO_PRESERVE_THINKING:-on}
+      GUFO_REASONING_BUDGET: ${GUFO_REASONING_BUDGET:--1}
+      GUFO_TEMPERATURE: ${GUFO_TEMPERATURE:-1.0}
+      GUFO_TOP_P: ${GUFO_TOP_P:-0.95}
+      GUFO_TOP_K: ${GUFO_TOP_K:-20}
+      GUFO_MIN_P: ${GUFO_MIN_P:-0.0}
+      GUFO_PRESENCE_PENALTY: ${GUFO_PRESENCE_PENALTY:-0.0}
+      GUFO_REPEAT_PENALTY: ${GUFO_REPEAT_PENALTY:-1.0}
+      GUFO_LOG_LEVEL: ${GUFO_LOG_LEVEL:-info}
+      GUFO_LOG_PROGRESS: ${GUFO_LOG_PROGRESS:-1}
+      GUFO_EXTRA_ARGS: ${GUFO_EXTRA_ARGS:-}
+
+    volumes:
+      - ${GUFO_MODELS_DIR:-/home/byspy/bosgame-ai/models/llama.cpp/Qwen4-35B-A3B-GGUF}:/models:ro
+      - ${GUFO_CACHE_DIR_HOST:-./cache}:/cache:rw
+      - ./scripts/entrypoint.sh:/usr/local/bin/entrypoint.sh:ro
+
+    entrypoint: ["/usr/local/bin/entrypoint.sh"]
+
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:${GUFO_API_PORT:-8738}/ready >/dev/null"]
+      interval: 10s
+      timeout: 15s
+      retries: 24
+      start_period: 3m
+
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  webui:
+    image: docker.io/library/nginx:alpine
+    container_name: ${GUFO_WEBUI_CONTAINER_NAME:-qwen4-35b-a3b-gufo-webui}
+    depends_on:
+      gufo:
+        condition: service_healthy
+    environment:
+      NGINX_ENTRYPOINT_LOCAL_RESOLVERS: "1"
+      NGINX_ENVSUBST_FILTER: "NGINX_LOCAL_RESOLVERS|GUFO_API_PORT"
+      GUFO_API_PORT: ${GUFO_API_PORT:-8738}
+    volumes:
+      - ./webui/html:/usr/share/nginx/html:ro
+      - ./webui/nginx.conf.template:/etc/nginx/templates/default.conf.template:ro
+    ports:
+      - "${GUFO_HOST:-0.0.0.0}:${GUFO_WEBUI_PORT:-3012}:80"
+    restart: unless-stopped
