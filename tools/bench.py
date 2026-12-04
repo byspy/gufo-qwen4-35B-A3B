@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Benchmark streaming per Qwen4-35B-A3B su Gufo 0.40.0: Short, Cold 4K, Warm Prefix Cache, Visione e Parallelo."""
+"""Benchmark streaming per Qwen4-35B-A3B su Gufo 0.40.0: Short, Cold 2K/4K, Warm Prefix, Parallelo e Visione."""
 import argparse
 import base64
 import concurrent.futures
@@ -75,20 +75,41 @@ def stream_chat(messages, max_tokens=256, temperature=0.0):
     t1 = time.perf_counter()
     ttft = (first_tok - t0) if first_tok else (t1 - t0)
     gen_time = (t1 - first_tok) if first_tok else 0.001
-    comp_toks = usage.get("completion_tokens") or timings.get("predicted_n") or chunks
-    prompt_toks = usage.get("prompt_tokens") or timings.get("prompt_n") or 0
-    cache_n = timings.get("cache_n", 0)
-    pp_tps = timings.get("prompt_per_second") or ((prompt_toks - cache_n) / max(ttft, 0.001))
-    tg_tps = timings.get("predicted_per_second") or (comp_toks / max(gen_time, 0.001))
+
+    prompt_n = timings.get("prompt_n") or usage.get("prompt_tokens") or 0
+    cache_n = timings.get("cache_n") or usage.get("cached_tokens") or 0
+    pred_n = timings.get("predicted_n") or usage.get("completion_tokens") or chunks
+    pp_tps = (
+        timings.get("prompt_per_second")
+        or usage.get("prompt_tokens_per_second")
+        or (max(prompt_n - cache_n, 0) / max(ttft, 0.001))
+    )
+    tg_tps = (
+        timings.get("predicted_per_second")
+        or usage.get("completion_tokens_per_second")
+        or (pred_n / max(gen_time, 0.001))
+    )
     return {
-        "prompt_tokens": prompt_toks,
+        "prompt_tokens": prompt_n,
         "cache_n": cache_n,
-        "completion_tokens": comp_toks,
+        "prompt_ms": timings.get("prompt_ms", ttft * 1000.0),
+        "completion_tokens": pred_n,
         "ttft_s": ttft,
         "total_s": t1 - t0,
         "pp_tps": pp_tps,
         "tg_tps": tg_tps,
+        "draft_acc": timings.get("draft_n_accepted") or usage.get("draft_tokens_accepted") or 0,
+        "draft_n": timings.get("draft_n") or usage.get("draft_tokens") or 0,
     }
+
+
+def fmt_row(label, r):
+    mtp = f" | MTP={r['draft_acc']}/{r['draft_n']}" if r["draft_n"] else ""
+    cache = f" (cache={r['cache_n']})" if r["cache_n"] else ""
+    return (
+        f"{label:<16}: prompt={r['prompt_tokens']} tok{cache} | gen={r['completion_tokens']} tok | "
+        f"TTFT={r['ttft_s']:.2f}s | Prefill={r['pp_tps']:.1f} t/s | Decode={r['tg_tps']:.1f} t/s{mtp}"
+    )
 
 
 def main():
@@ -100,14 +121,20 @@ def main():
     print(f"Benchmark verso {API} (modello: {MODEL})\n")
 
     res_short = stream_chat([{"role": "user", "content": "Scrivi una funzione Python ricorsiva per Fibonacci con memoization."}], max_tokens=192)
-    print(f"[1] Short         : prompt={res_short['prompt_tokens']} tok | gen={res_short['completion_tokens']} tok | TTFT={res_short['ttft_s']:.2f}s | PP={res_short['pp_tps']:.1f} t/s | Decode={res_short['tg_tps']:.1f} t/s")
+    print(fmt_row("[1] Short", res_short))
 
-    prefix = f"[ID:{uuid.uuid4()}] " + (FILLER * 110)
+    # ~2K token cold (confrontabile con `gufo bench -p 2048`)
+    p2k = f"[2K:{uuid.uuid4()}] " + (FILLER * 42) + "\nRiassumi in 3 punti chiave quanto sopra."
+    res_2k = stream_chat([{"role": "user", "content": p2k}], max_tokens=128)
+    print(fmt_row("[2] Cold ~2K", res_2k))
+
+    # ~4K token cold + warm prefix
+    prefix = f"[4K:{uuid.uuid4()}] " + (FILLER * 88)
     res_cold = stream_chat([{"role": "user", "content": prefix + "\nRiassumi in 3 punti chiave quanto sopra."}], max_tokens=160)
-    print(f"[2] Cold ~4K      : prompt={res_cold['prompt_tokens']} tok | gen={res_cold['completion_tokens']} tok | TTFT={res_cold['ttft_s']:.2f}s | PP={res_cold['pp_tps']:.1f} t/s | Decode={res_cold['tg_tps']:.1f} t/s")
+    print(fmt_row("[3] Cold ~4K", res_cold))
 
     res_warm = stream_chat([{"role": "user", "content": prefix + "\nOra elenca solo i componenti hardware citati."}], max_tokens=160)
-    print(f"[3] Warm Prefix   : prompt={res_warm['prompt_tokens']} tok (cache={res_warm['cache_n']}) | gen={res_warm['completion_tokens']} tok | TTFT={res_warm['ttft_s']:.2f}s | Decode={res_warm['tg_tps']:.1f} t/s")
+    print(fmt_row("[4] Warm Prefix", res_warm))
 
     if args.parallel > 1:
         t0 = time.perf_counter()
@@ -115,16 +142,17 @@ def main():
             futs = [
                 ex.submit(
                     stream_chat,
-                    [{"role": "user", "content": f"[PAR:{uuid.uuid4()}-{i}] " + (FILLER * 110) + "\nElenca 5 punti tecnici."}],
+                    [{"role": "user", "content": f"[PAR:{uuid.uuid4()}-{i}] " + (FILLER * 88) + "\nElenca 5 punti tecnici."}],
                     160,
                 )
                 for i in range(args.parallel)
             ]
             res_p = [f.result() for f in futs]
         wall = time.perf_counter() - t0
+        agg_pp = sum(r["pp_tps"] for r in res_p) / len(res_p)
         agg_tg = sum(r["tg_tps"] for r in res_p)
         avg_tg = agg_tg / len(res_p)
-        print(f"[4] Parallel x{args.parallel}  : avg_decode={avg_tg:.1f} t/s | agg_decode={agg_tg:.1f} t/s | wall={wall:.2f}s")
+        print(f"[5] Parallel x{args.parallel:<2}: avg_Prefill={agg_pp:.1f} t/s | avg_Decode={avg_tg:.1f} t/s | agg_Decode={agg_tg:.1f} t/s | wall={wall:.2f}s")
 
     if args.vision:
         b64 = make_test_png_b64()
@@ -137,7 +165,7 @@ def main():
                 ],
             }
         ], max_tokens=96)
-        print(f"[5] Vision (PNG)  : prompt={res_vis['prompt_tokens']} tok | gen={res_vis['completion_tokens']} tok | TTFT={res_vis['ttft_s']:.2f}s | Decode={res_vis['tg_tps']:.1f} t/s")
+        print(fmt_row("[6] Vision PNG", res_vis))
 
 
 if __name__ == "__main__":
